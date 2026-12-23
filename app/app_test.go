@@ -1,0 +1,282 @@
+package app
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/x/ansi"
+
+	"github.com/aditya-gupta-dev/godrive/drivetest"
+	"github.com/aditya-gupta-dev/godrive/googleauth"
+)
+
+const folderMIME = "application/vnd.google-apps.folder"
+
+// signedIn returns an app that is already connected to a fake Drive.
+func signedIn(t *testing.T) (*drivetest.Server, *App) {
+	s := drivetest.New()
+	t.Cleanup(s.Close)
+	dir := t.TempDir()
+	t.Setenv("HOME", t.TempDir())
+	os.WriteFile(filepath.Join(dir, "credentials.json"), []byte(`{"installed":{"client_id":"x","redirect_uris":["http://localhost"]}}`), 0o600)
+	os.WriteFile(filepath.Join(dir, "token.json"), fmt.Appendf(nil, `{"access_token":"a","refresh_token":"r","expiry":%q}`, time.Now().Add(time.Hour).Format(time.RFC3339)), 0o600)
+	return s, &App{Store: &googleauth.Store{Dir: dir}, BaseURL: s.URL}
+}
+
+// driver runs a browser the way Bubble Tea does, minus the terminal.
+type driver struct {
+	t    *testing.T
+	b    *browser
+	msgs chan tea.Msg
+	quit bool
+}
+
+func start(t *testing.T, a *App) *driver {
+	d := &driver{t: t, b: newBrowser(context.Background(), a), msgs: make(chan tea.Msg, 1000)}
+	d.b.width, d.b.height = 100, 20
+	d.exec(d.b.Init())
+	return d
+}
+
+func (d *driver) exec(cmd tea.Cmd) {
+	if cmd != nil {
+		go func() { d.msgs <- cmd() }()
+	}
+}
+
+func (d *driver) handle(msg tea.Msg) {
+	switch msg := msg.(type) {
+	case nil:
+	case tea.BatchMsg:
+		for _, c := range msg {
+			d.exec(c)
+		}
+	case tea.QuitMsg:
+		d.quit = true
+	default:
+		_, cmd := d.b.Update(msg)
+		d.exec(cmd)
+	}
+}
+
+func (d *driver) wait(what string, ok func() bool) {
+	d.t.Helper()
+	timeout := time.After(10 * time.Second)
+	for !ok() {
+		select {
+		case msg := <-d.msgs:
+			d.handle(msg)
+		case <-timeout:
+			d.t.Fatalf("never saw %s; the screen is:\n%s", what, ansi.Strip(d.b.render()))
+		}
+	}
+}
+
+func (d *driver) see(text string) {
+	d.t.Helper()
+	d.wait(text, func() bool { return strings.Contains(ansi.Strip(d.b.render()), text) })
+}
+
+// press sends named keys; text types it out.
+func (d *driver) press(keys ...string) {
+	special := map[string]rune{"enter": tea.KeyEnter, "esc": tea.KeyEscape, "down": tea.KeyDown, "backspace": tea.KeyBackspace, "end": tea.KeyEnd}
+	for _, k := range keys {
+		if code, ok := special[k]; ok {
+			d.handle(tea.KeyPressMsg{Code: code})
+			continue
+		}
+		d.text(k)
+	}
+}
+
+func (d *driver) text(s string) {
+	for _, r := range s {
+		d.handle(tea.KeyPressMsg{Code: r, Text: string(r)})
+	}
+}
+
+func (d *driver) clear() { d.b.prompt.input.SetValue("") }
+
+func TestBrowseAndManage(t *testing.T) {
+	s, a := signedIn(t)
+	docs := s.Add(drivetest.File{Name: "Documents", MIME: folderMIME, Parents: []string{"root"}})
+	s.Add(drivetest.File{Name: "inner.txt", Parents: []string{docs}, Content: []byte("inside")})
+	s.Add(drivetest.File{Name: "evil\x1b[2J.txt", Parents: []string{"root"}, Content: []byte("x")})
+	d := start(t, a)
+	d.see("Documents/")
+	d.see("you@example.com")
+	if strings.Contains(d.b.render(), "\x1b[2J") {
+		t.Error("a file name reached the terminal unescaped")
+	}
+
+	d.press("enter")
+	d.see("inner.txt")
+	d.press("r")
+	d.clear()
+	d.text("renamed.txt")
+	d.press("enter")
+	d.see("Renamed to renamed.txt")
+	d.press("n")
+	d.text("New")
+	d.press("enter")
+	d.see("New/")
+
+	// Move renamed.txt up to My Drive.
+	d.press("end", "m")
+	d.see("Moving renamed.txt")
+	d.press("backspace")
+	d.see("evil")
+	d.press("p")
+	d.see("Moved renamed.txt to My Drive")
+	if f, _ := s.Find("renamed.txt"); !reflect.DeepEqual(f.Parents, []string{"root"}) {
+		t.Errorf("parents after moving: %v", f.Parents)
+	}
+
+	d.press("/")
+	d.text("RENAMED")
+	d.press("enter")
+	d.see(`Search "RENAMED"`)
+	d.see("renamed.txt")
+	d.press("x", "n") // changed our mind
+	if f, _ := s.Find("renamed.txt"); f.Trashed {
+		t.Error("trashed without confirmation")
+	}
+	d.press("x", "y")
+	d.see("Nothing here")
+	if f, _ := s.Find("renamed.txt"); !f.Trashed {
+		t.Error("not trashed")
+	}
+	d.press("esc")
+	d.see("Documents/")
+	d.press("backspace")
+	d.see("Shared with me/")
+	d.press("u")
+	d.see("open a folder first")
+	d.press("q")
+	d.wait("quit", func() bool { return d.quit })
+}
+
+func TestTransfers(t *testing.T) {
+	s, a := signedIn(t)
+	s.Add(drivetest.File{Name: "report.txt", Parents: []string{"root"}, Content: []byte("numbers")})
+	local := t.TempDir()
+	os.WriteFile(filepath.Join(local, "up.bin"), make([]byte, 300<<10), 0o644)
+	d := start(t, a)
+	d.b.pickerDir, d.b.lastFolder = local, local
+	d.see("report.txt")
+	d.press("enter")
+	d.see("Save to folder")
+	d.press("enter")
+	d.see("Saved " + local)
+	if got, _ := os.ReadFile(filepath.Join(local, "report.txt")); string(got) != "numbers" {
+		t.Errorf("downloaded %q", got)
+	}
+
+	s.ByteRate = 400 << 10
+	d.press("u")
+	d.see("up.bin")
+	d.press("end", "enter")
+	d.see("Uploading up.bin")
+	d.see("Uploaded 1 file to My Drive")
+	if f, _ := s.Find("up.bin"); f.Size != 0 && len(f.Content) != 300<<10 {
+		t.Errorf("stored %d bytes", len(f.Content))
+	}
+	d.see("300.0 KB") // the list was refreshed
+
+	// Quitting mid-transfer asks first, then cancels.
+	s.ByteRate = 20 << 10
+	d.press("u", "end", "enter")
+	d.see("Uploading up.bin")
+	d.press("q")
+	d.see("Cancel it and quit?")
+	d.press("y")
+	d.wait("quit", func() bool { return d.quit })
+}
+
+func TestExpiredSignInLeadsBackToConnect(t *testing.T) {
+	_, a := signedIn(t)
+	d := start(t, a)
+	d.see("My Drive")
+	d.b.fail(googleauth.ErrNotLoggedIn)
+	d.see("Connect your Google account")
+}
+
+func TestFirstRunShowsSetup(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	d := start(t, &App{Store: &googleauth.Store{Dir: t.TempDir()}})
+	d.see("Create a project")
+	d.text("/nope.json")
+	d.press("enter")
+	d.see("no such file")
+}
+
+// Every screen must fit, or the terminal scrolls and the display breaks.
+func TestFitsSmallTerminals(t *testing.T) {
+	s, a := signedIn(t)
+	for i := range 50 {
+		s.Add(drivetest.File{Name: strings.Repeat("長い名前", 20) + fmt.Sprint(i), Parents: []string{"root"}})
+	}
+	d := start(t, a)
+	d.see("長い")
+	for _, size := range [][2]int{{120, 40}, {80, 24}, {50, 16}, {30, 14}} {
+		d.b.width, d.b.height = size[0], size[1]
+		for _, key := range []string{"", "end", "r", "esc", "u", "esc", "x", "n"} {
+			if key != "" {
+				d.press(key)
+			}
+			lines := strings.Split(d.b.render(), "\n")
+			if len(lines) > size[1] {
+				t.Errorf("%v after %q: %d lines", size, key, len(lines))
+			}
+			for _, l := range lines {
+				if ansi.StringWidth(l) > size[0] {
+					t.Errorf("%v after %q: too wide: %q", size, key, ansi.Strip(l))
+				}
+			}
+		}
+	}
+}
+
+func TestUploadCommand(t *testing.T) {
+	s, a := signedIn(t)
+	photos := s.Add(drivetest.File{Name: "Photos", MIME: folderMIME, Parents: []string{"root"}})
+	file := filepath.Join(t.TempDir(), "cat.jpg")
+	os.WriteFile(file, []byte("meow"), 0o644)
+	if err := a.run(context.Background(), []string{"upload", file, "--to", "Photos"}); err != nil {
+		t.Fatal(err)
+	}
+	if f, _ := s.Find("cat.jpg"); string(f.Content) != "meow" || f.Parents[0] != photos || f.MIME != "image/jpeg" {
+		t.Errorf("stored %+v", f)
+	}
+	if err := a.run(context.Background(), []string{"upload", file, "--to", "Nope"}); err == nil {
+		t.Error("no error for a missing folder")
+	}
+}
+
+func TestParseUpload(t *testing.T) {
+	for _, tt := range []struct {
+		args  string
+		paths []string
+		to    string
+		ok    bool
+	}{
+		{"a b --to X", []string{"a", "b"}, "X", true},
+		{"--to=X a", []string{"a"}, "X", true},
+		{"-- --to", []string{"--to"}, "", true},
+		{"a --to", nil, "", false},
+		{"a --tp X", nil, "", false},
+		{"", nil, "", false},
+	} {
+		paths, to, err := parseUpload(strings.Fields(tt.args))
+		if (err == nil) != tt.ok || !reflect.DeepEqual(paths, tt.paths) || to != tt.to {
+			t.Errorf("%q: %v %q %v", tt.args, paths, to, err)
+		}
+	}
+}
