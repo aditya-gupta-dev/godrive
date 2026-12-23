@@ -132,7 +132,11 @@ func (p *Picker) View(width, height int) string {
 			style = style.Foreground(lipgloss.Color("4"))
 		}
 		if i == p.pos {
-			style, prefix = style.Bold(true).Reverse(true), "> "
+			style, prefix = plain.Bold(true).Reverse(true).Foreground(lipgloss.Color("4")), "> "
+		}
+		if i == p.pos { // a full-width bar
+			name = ansi.Truncate(name, max(0, width-2), "…")
+			name += strings.Repeat(" ", max(0, width-2-lipgloss.Width(name)))
 		}
 		add(style, prefix+name)
 	}

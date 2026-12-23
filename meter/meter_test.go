@@ -1,6 +1,7 @@
 package meter
 
 import (
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -25,6 +26,9 @@ func TestMeter(t *testing.T) {
 	}
 	if v := m.View(100); !strings.Contains(v, "25%  100.0 MB of 400.0 MB  10.0 MB/s  30s left") {
 		t.Errorf("view is %q", v)
+	}
+	if fixed := regexp.MustCompile(`\x1b\[[0-9;:]*[34]8[;:][25][;:]`).FindString(m.View(100)); fixed != "" {
+		t.Errorf("the bar uses the fixed colour %q instead of the terminal's theme", fixed)
 	}
 	m.Update(now.Add(11*time.Second), 0, 400<<20) // a retry from the start
 	if m.Speed() != 0 {

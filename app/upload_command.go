@@ -161,5 +161,5 @@ func (v *uploadView) View() tea.View {
 	if v.res != nil {
 		return tea.NewView("")
 	}
-	return tea.NewView(v.t.view(v.width) + "\n" + faint.Render("ctrl+c to cancel"))
+	return tea.NewView(v.t.view(v.width) + "\n" + wrapHelp("ctrl+c cancel", v.width))
 }

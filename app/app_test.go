@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -215,6 +216,42 @@ func TestFirstRunShowsSetup(t *testing.T) {
 	d.text("/nope.json")
 	d.press("enter")
 	d.see("no such file")
+}
+
+// Fixed colours would clash with the user's terminal theme.
+func TestOnlyThemeColours(t *testing.T) {
+	s, a := signedIn(t)
+	s.Add(drivetest.File{Name: "Plan", MIME: "application/vnd.google-apps.document", Parents: []string{"root"}})
+	s.Add(drivetest.File{Name: "Sub", MIME: folderMIME, Parents: []string{"root"}})
+	local := t.TempDir()
+	os.WriteFile(filepath.Join(local, "up.bin"), make([]byte, 300<<10), 0o644)
+	s.ByteRate = 100 << 10
+	d := start(t, a)
+	d.b.pickerDir = local
+	d.see("Plan")
+	fixed := regexp.MustCompile(`\x1b\[[0-9;:]*[34]8[;:][25][;:]`) // 256-colour or RGB
+	check := func(where string) {
+		t.Helper()
+		if m := fixed.FindString(d.b.render()); m != "" {
+			t.Errorf("%s uses the fixed colour %q", where, m)
+		}
+	}
+	check("list")
+	d.press("r")
+	check("prompt")
+	d.press("esc", "x")
+	check("confirmation")
+	d.press("n", "m")
+	check("moving")
+	d.press("esc", "u")
+	check("picker")
+	d.press("enter")
+	d.see("Uploading up.bin")
+	check("transfer")
+	d.see("Uploaded 1 file")
+	check("success")
+	d.b.fail(googleauth.ErrNotLoggedIn)
+	check("sign-in")
 }
 
 // Every screen must fit, or the terminal scrolls and the display breaks.

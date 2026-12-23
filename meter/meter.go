@@ -31,7 +31,10 @@ type Meter struct {
 }
 
 func New() *Meter {
-	return &Meter{bar: progress.New(progress.WithColors(lipgloss.Color("4")), progress.WithFillCharacters('█', '░'), progress.WithoutPercentage())}
+	// Colour 4 and the default colour both come from the terminal's theme.
+	bar := progress.New(progress.WithColors(lipgloss.Color("4")), progress.WithFillCharacters('█', '░'), progress.WithoutPercentage())
+	bar.EmptyColor = lipgloss.NoColor{}
+	return &Meter{bar: bar}
 }
 
 // Update records how much is done. A total of 0 means the size is unknown.

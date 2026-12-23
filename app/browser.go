@@ -12,6 +12,7 @@ import (
 
 	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 
 	"github.com/aditya-gupta-dev/godrive/drive"
 	"github.com/aditya-gupta-dev/godrive/googleauth"
@@ -87,7 +88,7 @@ type browser struct {
 	width, height int
 	screen        screen
 	status        string
-	failed        bool // status is an error
+	tone          lipgloss.Style // of the status
 	quitting      bool
 
 	flow       *googleauth.Flow
@@ -201,7 +202,10 @@ func expandHome(path string) string {
 	return path
 }
 
-func (b *browser) say(s string) { b.status, b.failed = clean(s), false }
+func (b *browser) say(s string) { b.status, b.tone = clean(s), plain }
+
+// succeed is say for something that worked out.
+func (b *browser) succeed(s string) { b.status, b.tone = clean(s), good }
 
 func (b *browser) fail(err error) {
 	if err == nil || errors.Is(err, context.Canceled) {
@@ -210,7 +214,7 @@ func (b *browser) fail(err error) {
 	if errors.Is(err, googleauth.ErrNotLoggedIn) && b.screen == screenBrowse {
 		b.screen, b.prompt, b.confirm, b.picker = screenConnect, nil, nil, nil
 	}
-	b.status, b.failed = clean(strings.ReplaceAll(err.Error(), "\n", "; ")), true
+	b.status, b.tone = clean(strings.ReplaceAll(err.Error(), "\n", "; ")), bad
 }
 
 func (b *browser) here() *place { return b.stack[len(b.stack)-1] }
@@ -280,6 +284,7 @@ func (b *browser) act(doing, done string, fn func(context.Context, *drive.Client
 func (b *browser) ask(title, value string, submit func(string) tea.Cmd) tea.Cmd {
 	in := textinput.New()
 	in.Prompt = ""
+	in.SetStyles(inputStyles())
 	in.SetValue(value)
 	in.CursorEnd()
 	b.prompt = &prompt{title, in, submit}
@@ -350,7 +355,7 @@ func (b *browser) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			b.fail(msg.err)
 			return b, nil
 		}
-		b.say(msg.done)
+		b.succeed(msg.done)
 		return b, b.changed()
 	case loginMsg:
 		if msg.flow != b.flow {
@@ -397,7 +402,7 @@ func (b *browser) finished(msg transferDone) tea.Cmd {
 	case msg.err != nil:
 		b.fail(msg.err)
 	default:
-		b.say(msg.summary)
+		b.succeed(msg.summary)
 	}
 	if msg.t.folder != "" && b.screen == screenBrowse {
 		for _, p := range b.stack {
@@ -448,7 +453,7 @@ func (b *browser) key(msg tea.KeyPressMsg) tea.Cmd {
 	case screenWaiting:
 		switch key {
 		case "c":
-			b.say("Link copied")
+			b.succeed("Link copied")
 			return tea.SetClipboard(b.flow.URL)
 		case "esc":
 			b.stopWait()

@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
@@ -13,16 +14,36 @@ import (
 	"github.com/aditya-gupta-dev/godrive/meter"
 )
 
-// The 16 basic colours follow the user's terminal theme, light or dark.
+// Only the terminal's own 16 colours are used, never fixed ones, so everything
+// follows the user's theme and changes along with it.
 var (
-	bold   = lipgloss.NewStyle().Bold(true)
-	faint  = lipgloss.NewStyle().Faint(true)
-	accent = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("4"))
-	folder = lipgloss.NewStyle().Foreground(lipgloss.Color("4"))
-	warn   = lipgloss.NewStyle().Foreground(lipgloss.Color("3"))
-	bad    = lipgloss.NewStyle().Foreground(lipgloss.Color("1"))
-	cursor = lipgloss.NewStyle().Bold(true).Reverse(true)
+	red     = lipgloss.Color("1")
+	green   = lipgloss.Color("2")
+	yellow  = lipgloss.Color("3")
+	blue    = lipgloss.Color("4")
+	magenta = lipgloss.Color("5")
+	cyan    = lipgloss.Color("6")
+
+	plain  = lipgloss.NewStyle()
+	faint  = plain.Faint(true)
+	accent = plain.Bold(true).Foreground(blue)
+	folder = plain.Foreground(blue)
+	kind   = plain.Foreground(magenta)
+	hotkey = plain.Foreground(cyan)
+	good   = plain.Foreground(green)
+	warn   = plain.Foreground(yellow)
+	bad    = plain.Foreground(red)
+	cursor = plain.Bold(true).Reverse(true).Foreground(blue)
 )
+
+// inputStyles replaces the text field's default greys.
+func inputStyles() textinput.Styles {
+	state := textinput.StyleState{Text: plain, Placeholder: faint, Suggestion: faint, Prompt: plain}
+	s := textinput.Styles{Focused: state, Blurred: state}
+	s.Cursor.Color = blue
+	s.Cursor.Blink = true
+	return s
+}
 
 const (
 	browseHelp = "enter open  ← back  / search  u upload  d download  n new folder  r rename  m move  x trash  ctrl+r refresh  q quit"
@@ -52,12 +73,12 @@ func (b *browser) render() string {
 	var text string
 	switch b.screen {
 	case screenSetup:
-		text = setupSteps + "\n\nThen enter the path of the downloaded file:\n\n> " + b.prompt.input.View() + "\n\n" + faint.Render("enter continue  esc quit")
+		text = setupSteps + "\n\nThen enter the path of the downloaded file:\n\n> " + b.prompt.input.View() + "\n\n" + wrapHelp("enter continue  esc quit", b.width)
 	case screenConnect:
 		text = "Connect your Google account to browse and upload to your Drive.\n\nYour browser will open so you can sign in and allow access. If Google says\nthe app isn't verified, that's your own OAuth client: choose Advanced, then\ncontinue.\n\n" +
-			faint.Render("enter connect  q quit")
+			wrapHelp("enter connect  q quit", b.width)
 	case screenWaiting:
-		text = "Finish signing in with your web browser. If it didn't open, use this link:\n\n" + b.flow.URL + "\n\n" + faint.Render("c copy link  esc cancel")
+		text = "Finish signing in with your web browser. If it didn't open, use this link:\n\n" + b.flow.URL + "\n\n" + wrapHelp("c copy link  esc cancel", b.width)
 	}
 	if b.status != "" {
 		text += "\n\n" + b.statusLine()
@@ -65,12 +86,7 @@ func (b *browser) render() string {
 	return lipgloss.NewStyle().Width(max(20, b.width-2)).Padding(1, 2).Render(accent.Render("godrive") + "\n\n" + text)
 }
 
-func (b *browser) statusLine() string {
-	if b.failed {
-		return bad.Render(b.status)
-	}
-	return b.status
-}
+func (b *browser) statusLine() string { return b.tone.Render(b.status) }
 
 func (b *browser) header() string {
 	names := make([]string, len(b.stack))
@@ -95,7 +111,7 @@ func (b *browser) header() string {
 		left = ansi.TruncateLeft(left, w-room+1, "…")
 	}
 	gap := strings.Repeat(" ", max(0, b.width-lipgloss.Width(left)-lipgloss.Width(right)))
-	return bold.Render(left) + gap + faint.Render(right)
+	return accent.Render(left) + gap + faint.Render(right)
 }
 
 func (b *browser) footer() string {
@@ -114,7 +130,7 @@ func (b *browser) footer() string {
 		in := &b.prompt.input
 		in.SetWidth(max(10, b.width-lipgloss.Width(b.prompt.title)-4))
 		in.SetCursor(in.Position()) // makes it scroll to fit the new width
-		return strings.Join(append(lines, bold.Render(b.prompt.title+": ")+b.prompt.input.View(), faint.Render("enter ok  esc cancel")), "\n")
+		return strings.Join(append(lines, accent.Render(b.prompt.title+": ")+b.prompt.input.View(), wrapHelp("enter ok  esc cancel", b.width)), "\n")
 	}
 	switch {
 	case b.status != "":
@@ -134,13 +150,16 @@ func (b *browser) footer() string {
 	return strings.Join(append(lines, wrapHelp(help, b.width)), "\n")
 }
 
-// wrapHelp breaks between "key action" pairs, never inside one.
+// wrapHelp highlights the key in each "key action" pair and breaks lines only
+// between pairs.
 func wrapHelp(help string, width int) string {
 	var lines []string
 	line := ""
 	for pair := range strings.SplitSeq(help, "  ") {
+		key, action, _ := strings.Cut(pair, " ")
+		pair = hotkey.Render(key) + faint.Render(" "+action)
 		if line != "" && lipgloss.Width(line+"  "+pair) > width {
-			lines = append(lines, faint.Render(line))
+			lines = append(lines, line)
 			line = ""
 		}
 		if line != "" {
@@ -148,7 +167,7 @@ func wrapHelp(help string, width int) string {
 		}
 		line += pair
 	}
-	return strings.Join(append(lines, faint.Render(line)), "\n")
+	return strings.Join(append(lines, line), "\n")
 }
 
 // rows is how many files fit on screen.
@@ -185,7 +204,7 @@ func (b *browser) list(height int) string {
 
 func row(f drive.File, width int, selected, nameOnly bool) string {
 	name := clean(strings.ReplaceAll(f.Name, "\n", " "))
-	style := lipgloss.NewStyle()
+	style := plain
 	if f.IsFolder() {
 		name, style = name+"/", folder
 	}
@@ -196,24 +215,28 @@ func row(f drive.File, width int, selected, nameOnly bool) string {
 	if size == "" && !f.IsFolder() {
 		size = meter.Bytes(f.Size)
 	}
-	columns := ""
+	date, last := "", ""
 	if !nameOnly && width >= 45 {
-		columns = fmt.Sprintf("  %10s", size)
+		last = fmt.Sprintf("  %10s", size)
 		if width >= 65 {
-			columns = fmt.Sprintf("  %-12s", when(f.Modified)) + columns
+			date = fmt.Sprintf("  %-12s", when(f.Modified))
 		}
 	}
 	marker := "  "
 	if selected {
 		marker = "> "
 	}
-	room := max(1, width-lipgloss.Width(columns)-3)
+	room := max(1, width-lipgloss.Width(date+last)-3)
 	name = ansi.Truncate(name, room, "…")
 	name += strings.Repeat(" ", max(0, room-lipgloss.Width(name)))
 	if selected {
-		return cursor.Render(marker + name + columns + " ")
+		return cursor.Render(marker + name + date + last + " ")
 	}
-	return style.Render(marker+name) + faint.Render(columns)
+	lastStyle := faint
+	if f.Kind() != "" {
+		lastStyle = kind
+	}
+	return style.Render(marker+name) + faint.Render(date) + lastStyle.Render(last)
 }
 
 func when(t time.Time) string {
