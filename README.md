@@ -18,3 +18,17 @@ godrive upload cat.jpg --to Photos/2024    upload files or folders
 godrive download Photos/2024/cat.jpg       download files
 godrive help                               everything else
 ```
+
+## Install
+
+Linux, macOS and FreeBSD:
+
+```
+curl -fsSL https://raw.githubusercontent.com/aditya-gupta-dev/godrive/main/install.sh | sh
+```
+
+Windows, in PowerShell:
+
+```
+irm https://raw.githubusercontent.com/aditya-gupta-dev/godrive/main/install.ps1 | iex
+```
