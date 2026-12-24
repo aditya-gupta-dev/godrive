@@ -51,7 +51,7 @@ func setup(t *testing.T) (*fakeGoogle, *Store) {
 	g.Server = httptest.NewServer(mux)
 	t.Cleanup(g.Close)
 
-	s := &Store{Dir: filepath.Join(t.TempDir(), "conf"), Scopes: []string{scope}, RevokeURL: g.URL + "/revoke"}
+	s := &Store{Dir: filepath.Join(t.TempDir(), "conf"), TokenDir: filepath.Join(t.TempDir(), "cache"), Scopes: []string{scope}, RevokeURL: g.URL + "/revoke"}
 	if _, err := s.StartLogin(); !errors.Is(err, ErrNoCredentials) {
 		t.Errorf("without a client file the error is %v", err)
 	}
@@ -112,8 +112,8 @@ func TestLoginUseAndLogout(t *testing.T) {
 	if got, err := fetch(t, g, s); err != nil || got != "Bearer access-authorization_code" {
 		t.Errorf("sent %q, %v", got, err)
 	}
-	for _, f := range []string{"token.json", "credentials.json"} {
-		if info, err := os.Stat(filepath.Join(s.Dir, f)); err != nil || info.Mode().Perm() != 0o600 {
+	for _, f := range []string{filepath.Join(s.TokenDir, "token.json"), filepath.Join(s.Dir, "credentials.json")} {
+		if info, err := os.Stat(f); err != nil || info.Mode().Perm() != 0o600 {
 			t.Errorf("%s: %v %v, want mode 0600", f, info, err)
 		}
 	}
@@ -134,7 +134,7 @@ func TestRefreshIsSavedAndExpiryIsRecognized(t *testing.T) {
 	if got, err := fetch(t, g, s); err != nil || got != "Bearer access-refresh_token" {
 		t.Errorf("sent %q, %v", got, err)
 	}
-	if data, _ := os.ReadFile(filepath.Join(s.Dir, "token.json")); !strings.Contains(string(data), "access-refresh_token") {
+	if data, _ := os.ReadFile(filepath.Join(s.TokenDir, "token.json")); !strings.Contains(string(data), "access-refresh_token") {
 		t.Error("the refreshed token was not saved")
 	}
 	g.revoked = true

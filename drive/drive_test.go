@@ -91,26 +91,56 @@ func TestRetries(t *testing.T) {
 	}
 }
 
-func TestResolveFolder(t *testing.T) {
+func TestResolve(t *testing.T) {
 	c := serve(t, func(w http.ResponseWriter, r *http.Request) {
-		q, folder := r.FormValue("q"), `{"id":%q,"name":%q,"mimeType":"application/vnd.google-apps.folder"}`
+		q := r.FormValue("q")
+		item := func(id, name, kind string) string {
+			return fmt.Sprintf(`{"id":%q,"name":%q,"mimeType":"application/vnd.google-apps.%s"}`, id, name, kind)
+		}
 		var files []string
 		switch {
+		case r.URL.Path == "/drive/v3/files/1a-B_c":
+			io.WriteString(w, item("1a-B_c", "Linked", "document"))
+			return
 		case strings.Contains(q, "'Photos'") && strings.Contains(q, "'root' in parents"):
-			files = []string{fmt.Sprintf(folder, "p", "Photos"), fmt.Sprintf(folder, "q", "photos")}
+			files = []string{item("p", "Photos", "folder"), item("q", "photos", "folder"), item("d", "Photos", "document")}
 		case strings.Contains(q, "'2024'") && strings.Contains(q, "'p' in parents"):
-			files = []string{fmt.Sprintf(folder, "y", "2024")}
+			files = []string{item("y", "2024", "folder")}
 		case strings.Contains(q, "'Twice'"):
-			files = []string{fmt.Sprintf(folder, "1", "Twice"), fmt.Sprintf(folder, "2", "Twice")}
+			files = []string{item("1", "Twice", "folder"), item("2", "Twice", "folder")}
+		case strings.Contains(q, "'note'"):
+			files = []string{item("n", "Note", "document")}
 		}
 		io.WriteString(w, `{"files":[`+strings.Join(files, ",")+`]}`)
 	})
 	for spec, want := range map[string]string{
-		"": "root", "/": "root", "Photos/2024": "y", "/Photos/": "p", "Nope": "", "Twice": "",
+		"": "root", "/": "root", "Photos/2024": "y", "/Photos/2024/": "y", "note": "n", "note/x": "", "Nope": "", "Twice": "",
+		"Photos": "", // a folder and a document
 		"https://drive.google.com/drive/u/0/folders/1a-B_c?usp=sharing": "1a-B_c",
+		"https://docs.google.com/document/d/1a-B_c/edit":                "1a-B_c",
+		"https://drive.google.com/open?id=1a-B_c":                       "1a-B_c",
 	} {
-		if got, err := c.ResolveFolder(context.Background(), spec); got != want || (err == nil) != (want != "") {
-			t.Errorf("ResolveFolder(%q) = %q, %v; want %q", spec, got, err, want)
+		if got, err := c.Resolve(context.Background(), spec); got.ID != want || (err == nil) != (want != "") {
+			t.Errorf("Resolve(%q) = %q, %v; want %q", spec, got.ID, err, want)
 		}
+	}
+}
+
+func TestChanges(t *testing.T) {
+	c := serve(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.FormValue("pageToken") {
+		case "1":
+			io.WriteString(w, `{"nextPageToken":"2","changes":[{"fileId":"a","file":{"parents":["p"]}},{"changeType":"drive"}]}`)
+		case "2":
+			io.WriteString(w, `{"newStartPageToken":"3","changes":[{"fileId":"b","removed":true},{"fileId":"c","file":{"parents":["p"],"trashed":true}}]}`)
+		}
+	})
+	first, next, more, err := c.Changes(context.Background(), "1")
+	if err != nil || len(first) != 1 || first[0].Gone || first[0].Parents[0] != "p" || next != "2" || !more {
+		t.Errorf("first page: %+v %q %v %v", first, next, more, err)
+	}
+	last, next, more, err := c.Changes(context.Background(), next)
+	if err != nil || len(last) != 2 || !last[0].Gone || !last[1].Gone || next != "3" || more {
+		t.Errorf("last page: %+v %q %v %v", last, next, more, err)
 	}
 }

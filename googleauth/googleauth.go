@@ -47,13 +47,20 @@ func (e loginError) Permanent() bool { return true }
 
 // Store keeps an OAuth client and the user's sign-in in a private folder.
 type Store struct {
-	Dir       string   // holds credentials.json and token.json
+	Dir       string   // holds credentials.json, and token.json unless TokenDir is set
+	TokenDir  string   // optional; holds token.json
 	Scopes    []string // the access to ask for
 	RevokeURL string   // optional; defaults to Google's
 }
 
 func (s *Store) credentials() string { return filepath.Join(s.Dir, "credentials.json") }
-func (s *Store) token() string       { return filepath.Join(s.Dir, "token.json") }
+
+func (s *Store) token() string {
+	if s.TokenDir != "" {
+		return filepath.Join(s.TokenDir, "token.json")
+	}
+	return filepath.Join(s.Dir, "token.json")
+}
 
 // parseConfig accepts only "Desktop app" clients: the other kinds reject the
 // localhost redirect that Flow relies on.

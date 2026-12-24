@@ -14,7 +14,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -67,6 +66,24 @@ func (f File) Kind() string {
 	return strings.ToUpper(k[:1]) + k[1:]
 }
 
+const fileFields = "id,name,mimeType,size,modifiedTime,shortcutDetails(targetId,targetMimeType)"
+
+// apiFile is a file the way Drive describes it.
+type apiFile struct {
+	ID, Name, MimeType string
+	Size               int64 `json:",string"`
+	ModifiedTime       time.Time
+	ShortcutDetails    struct{ TargetID, TargetMimeType string }
+}
+
+func (f apiFile) file() File {
+	out := File{ID: f.ID, TargetID: f.ID, Name: f.Name, MIME: f.MimeType, Size: f.Size, Modified: f.ModifiedTime}
+	if f.MimeType == shortcutMIME && f.ShortcutDetails.TargetID != "" {
+		out.Shortcut, out.TargetID, out.MIME = true, f.ShortcutDetails.TargetID, f.ShortcutDetails.TargetMimeType
+	}
+	return out
+}
+
 // Client talks to Drive on behalf of one user.
 type Client struct {
 	HTTP    *http.Client
@@ -104,6 +121,19 @@ func (c *Client) Account(ctx context.Context) (Account, error) {
 // List returns everything in a folder, folders first.
 func (c *Client) List(ctx context.Context, folderID string) ([]File, error) {
 	files, _, err := c.query(ctx, quote(folderID)+" in parents and trashed = false", "user", 0)
+	return files, err
+}
+
+// Get looks up one file or folder.
+func (c *Client) Get(ctx context.Context, id string) (File, error) {
+	var f apiFile
+	err := c.do(ctx, http.MethodGet, "/files/"+url.PathEscape(id), url.Values{"supportsAllDrives": {"true"}, "fields": {fileFields}}, nil, &f)
+	return f.file(), err
+}
+
+// Find returns the items in a folder that have this name. Drive allows several.
+func (c *Client) Find(ctx context.Context, name, folderID string) ([]File, error) {
+	files, _, err := c.query(ctx, fmt.Sprintf("name = %s and %s in parents and trashed = false", quote(name), quote(folderID)), "user", 0)
 	return files, err
 }
 
@@ -148,27 +178,18 @@ func (c *Client) query(ctx context.Context, q, corpora string, limit int) (out [
 		"pageSize":                  {"1000"},
 		"supportsAllDrives":         {"true"},
 		"includeItemsFromAllDrives": {"true"},
-		"fields":                    {"nextPageToken,files(id,name,mimeType,size,modifiedTime,shortcutDetails(targetId,targetMimeType))"},
+		"fields":                    {"nextPageToken,files(" + fileFields + ")"},
 	}
 	for {
 		var r struct {
 			NextPageToken string
-			Files         []struct {
-				ID, Name, MimeType string
-				Size               int64 `json:",string"`
-				ModifiedTime       time.Time
-				ShortcutDetails    struct{ TargetID, TargetMimeType string }
-			}
+			Files         []apiFile
 		}
 		if err := c.do(ctx, http.MethodGet, "/files", v, nil, &r); err != nil {
 			return nil, false, err
 		}
 		for _, f := range r.Files {
-			file := File{ID: f.ID, TargetID: f.ID, Name: f.Name, MIME: f.MimeType, Size: f.Size, Modified: f.ModifiedTime}
-			if f.MimeType == shortcutMIME && f.ShortcutDetails.TargetID != "" {
-				file.Shortcut, file.TargetID, file.MIME = true, f.ShortcutDetails.TargetID, f.ShortcutDetails.TargetMimeType
-			}
-			out = append(out, file)
+			out = append(out, f.file())
 		}
 		full := limit > 0 && len(out) >= limit
 		if full {
@@ -235,40 +256,6 @@ func (c *Client) Move(ctx context.Context, id, destID string) error {
 		q.Set("removeParents", strings.Join(r.Parents, ","))
 	}
 	return c.do(ctx, http.MethodPatch, path, q, map[string]any{}, nil)
-}
-
-var folderLink = regexp.MustCompile(`^https?://drive\.google\.com/.*/folders/([\w-]+)`)
-
-// ResolveFolder turns a My Drive path such as "Photos/2024", or a folder link
-// copied from Drive's website, into a folder ID.
-func (c *Client) ResolveFolder(ctx context.Context, spec string) (string, error) {
-	if m := folderLink.FindStringSubmatch(spec); m != nil {
-		return m[1], nil
-	}
-	id, seen := RootID, "My Drive"
-	for part := range strings.SplitSeq(spec, "/") {
-		if part == "" {
-			continue
-		}
-		q := fmt.Sprintf("name = %s and mimeType = %s and %s in parents and trashed = false", quote(part), quote(FolderMIME), quote(id))
-		found, _, err := c.query(ctx, q, "user", 0)
-		if err != nil {
-			return "", err
-		}
-		// In case Drive matched loosely, prefer names that are exactly the same.
-		if exact := slices.DeleteFunc(slices.Clone(found), func(f File) bool { return f.Name != part }); len(exact) > 0 {
-			found = exact
-		}
-		switch len(found) {
-		case 0:
-			return "", fmt.Errorf("there is no folder %q in %s", part, seen)
-		case 1:
-			id, seen = found[0].ID, seen+"/"+found[0].Name
-		default:
-			return "", fmt.Errorf("there are %d folders named %q in %s; use the folder's link from drive.google.com instead", len(found), part, seen)
-		}
-	}
-	return id, nil
 }
 
 // do sends one API request, retrying temporary failures.

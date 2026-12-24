@@ -10,12 +10,24 @@ import (
 	"net/http/httptest"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 )
 
 const folderMIME = "application/vnd.google-apps.folder"
+
+// RootID is the real ID of My Drive. As in the real Drive, "root" works in
+// requests but answers always have the real ID.
+const RootID = "0AFakeRoot"
+
+func realID(id string) string {
+	if id == "root" {
+		return RootID
+	}
+	return id
+}
 
 // File is a stored file or folder.
 type File struct {
@@ -40,6 +52,8 @@ type Server struct {
 	files    []*File
 	sessions map[string]*File
 	next     int
+	changes  []string // IDs of changed files, oldest first
+	calls    []string
 }
 
 func New() *Server {
@@ -54,6 +68,12 @@ func New() *Server {
 	mux.HandleFunc("GET /drive/v3/drives", func(w http.ResponseWriter, r *http.Request) {
 		reply(w, map[string]any{"drives": []any{}})
 	})
+	mux.HandleFunc("GET /drive/v3/changes/startPageToken", func(w http.ResponseWriter, r *http.Request) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		reply(w, map[string]string{"startPageToken": strconv.Itoa(len(s.changes))})
+	})
+	mux.HandleFunc("GET /drive/v3/changes", s.listChanges)
 	mux.HandleFunc("GET /drive/v3/files", s.list)
 	mux.HandleFunc("POST /drive/v3/files", s.create)
 	mux.HandleFunc("GET /drive/v3/files/{id}", s.get)
@@ -61,8 +81,62 @@ func New() *Server {
 	mux.HandleFunc("PATCH /drive/v3/files/{id}", s.update)
 	mux.HandleFunc("POST /upload/drive/v3/files", s.openUpload)
 	mux.HandleFunc("PUT /session/{id}", s.receive)
-	s.Server = httptest.NewServer(mux)
+	s.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s.mu.Lock()
+		s.calls = append(s.calls, r.Method+" "+r.URL.Path)
+		s.mu.Unlock()
+		mux.ServeHTTP(w, r)
+	}))
+	s.add(&File{ID: RootID, Name: "My Drive", MIME: folderMIME})
 	return s
+}
+
+// Calls returns the requests received since the previous call, such as
+// "GET /drive/v3/files".
+func (s *Server) Calls() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	calls := s.calls
+	s.calls = nil
+	return calls
+}
+
+// Edit changes a file the way another device would.
+func (s *Server) Edit(id string, fn func(*File)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, f := range s.files {
+		if f.ID == id {
+			fn(f)
+			s.changes = append(s.changes, id)
+		}
+	}
+}
+
+func (s *Server) listChanges(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	from, err := strconv.Atoi(r.FormValue("pageToken"))
+	if err != nil || from > len(s.changes) {
+		w.WriteHeader(http.StatusBadRequest)
+		fmt.Fprint(w, `{"error":{"message":"Invalid Value","errors":[{"reason":"invalid"}]}}`)
+		return
+	}
+	size, _ := strconv.Atoi(r.FormValue("pageSize"))
+	to := min(len(s.changes), from+max(1, size))
+	list := []any{}
+	for _, id := range s.changes[from:to] {
+		for _, f := range s.files {
+			if f.ID == id {
+				list = append(list, map[string]any{"fileId": id, "file": f})
+			}
+		}
+	}
+	key := "newStartPageToken"
+	if to < len(s.changes) {
+		key = "nextPageToken"
+	}
+	reply(w, map[string]any{"changes": list, key: strconv.Itoa(to)})
 }
 
 // Add stores f, filling in an ID, and returns the ID.
@@ -80,7 +154,11 @@ func (s *Server) add(f *File) string {
 	if f.Size == 0 {
 		f.Size = int64(len(f.Content))
 	}
+	for i, p := range f.Parents {
+		f.Parents[i] = realID(p)
+	}
 	s.files = append(s.files, f)
+	s.changes = append(s.changes, f.ID)
 	return f.ID
 }
 
@@ -108,10 +186,10 @@ func (s *Server) list(w http.ResponseWriter, r *http.Request) {
 	q := r.FormValue("q")
 	found := []*File{}
 	for _, f := range s.files {
-		if f.Trashed || strings.Contains(q, "sharedWithMe = true") != f.Shared {
+		if f.Trashed || f.ID == RootID || strings.Contains(q, "sharedWithMe = true") != f.Shared {
 			continue
 		}
-		if m := inParent.FindStringSubmatch(q); m != nil && !slices.Contains(f.Parents, m[1]) {
+		if m := inParent.FindStringSubmatch(q); m != nil && !slices.Contains(f.Parents, realID(m[1])) {
 			continue
 		}
 		if m := named.FindStringSubmatch(q); m != nil {
@@ -130,7 +208,7 @@ func (s *Server) list(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) find(w http.ResponseWriter, r *http.Request) *File {
 	for _, f := range s.files {
-		if f.ID == r.PathValue("id") {
+		if f.ID == realID(r.PathValue("id")) {
 			return f
 		}
 	}
@@ -172,8 +250,9 @@ func (s *Server) update(w http.ResponseWriter, r *http.Request) {
 	if add := r.FormValue("addParents"); add != "" {
 		gone := strings.Split(r.FormValue("removeParents"), ",")
 		f.Parents = slices.DeleteFunc(f.Parents, func(p string) bool { return slices.Contains(gone, p) })
-		f.Parents = append(f.Parents, add)
+		f.Parents = append(f.Parents, realID(add))
 	}
+	s.changes = append(s.changes, f.ID)
 	reply(w, f)
 }
 

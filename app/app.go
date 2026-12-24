@@ -17,6 +17,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/term"
 
+	"github.com/aditya-gupta-dev/godrive/cache"
 	"github.com/aditya-gupta-dev/godrive/download"
 	"github.com/aditya-gupta-dev/godrive/drive"
 	"github.com/aditya-gupta-dev/godrive/googleauth"
@@ -26,12 +27,18 @@ import (
 const usage = `godrive - Google Drive in your terminal
 
   godrive                                 browse your Drive
-  godrive upload <path>... [--to folder]  upload files or folders
+  godrive list [folder]                   list a folder, or My Drive
+      --shared                              list what others shared with you
+      --json                                print JSON, for scripts
+      --refresh                             ask Drive again, ignoring the cache
+  godrive upload <path>... [--to folder]  upload files or folders to Drive
+  godrive download <file>... [--to dir]   download files, by default to here
   godrive login [client.json]             connect your Google account
   godrive logout                          disconnect and forget the account
+  godrive version                         print the version
 
---to takes a path in My Drive, like "Photos/2024", or a folder link copied from
-drive.google.com. Without it, uploads go to the top of My Drive.
+Files and folders in Drive are written as a path in My Drive, like
+"Photos/2024/cat.jpg", or as a link copied from drive.google.com.
 `
 
 const setupSteps = `godrive needs its own free Google "OAuth client". You only do this once:
@@ -48,6 +55,7 @@ const setupSteps = `godrive needs its own free Google "OAuth client". You only d
 // App is the whole program.
 type App struct {
 	Store   *googleauth.Store
+	Cache   *cache.Store
 	BaseURL string // empty for the real Google Drive
 }
 
@@ -56,15 +64,38 @@ func New() (*App, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &App{Store: &googleauth.Store{
-		Dir:    filepath.Join(base, "godrive"),
-		Scopes: []string{"https://www.googleapis.com/auth/drive"},
-	}}, nil
+	cacheBase, err := os.UserCacheDir()
+	if err != nil {
+		return nil, err
+	}
+	config, cached := filepath.Join(base, "godrive"), filepath.Join(cacheBase, "godrive")
+	moveToken(config, cached)
+	return &App{
+		Store: &googleauth.Store{Dir: config, TokenDir: cached, Scopes: []string{"https://www.googleapis.com/auth/drive"}},
+		// The number goes up when the format of saved listings changes.
+		Cache: &cache.Store{Dir: filepath.Join(cached, "listings-1")},
+	}, nil
+}
+
+// moveToken brings along the sign-in from versions that kept it with the
+// settings. If that fails, the user only has to sign in again.
+func moveToken(from, to string) {
+	from, to = filepath.Join(from, "token.json"), filepath.Join(to, "token.json")
+	if _, err := os.Stat(from); err != nil {
+		return
+	}
+	if _, err := os.Stat(to); err == nil {
+		_ = os.Remove(from) // left over from before a newer sign-in
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(to), 0o700); err == nil {
+		_ = os.Rename(from, to)
+	}
 }
 
 // clients is everything that needs a signed-in user.
 type clients struct {
-	drive    *drive.Client
+	library  *library
 	upload   *upload.Client
 	download *download.Client
 }
@@ -75,7 +106,7 @@ func (a *App) connect(ctx context.Context) (*clients, error) {
 		return nil, err
 	}
 	return &clients{
-		drive:    &drive.Client{HTTP: hc, BaseURL: a.BaseURL},
+		library:  &library{Client: &drive.Client{HTTP: hc, BaseURL: a.BaseURL}, store: a.Cache},
 		upload:   &upload.Client{HTTP: hc, BaseURL: a.BaseURL},
 		download: &download.Client{HTTP: hc, BaseURL: a.BaseURL},
 	}, nil
@@ -88,6 +119,9 @@ func (a *App) Main(args []string) int {
 	err := a.run(ctx, args)
 	switch {
 	case err == nil:
+		return 0
+	case errors.Is(err, errHelp):
+		fmt.Print(usage)
 		return 0
 	case errors.Is(err, context.Canceled):
 		fmt.Fprintln(os.Stderr, "Cancelled.")
@@ -112,17 +146,27 @@ func (a *App) run(ctx context.Context, args []string) error {
 	switch command {
 	case "upload":
 		return a.uploadCommand(ctx, args)
+	case "download":
+		return a.downloadCommand(ctx, args)
+	case "list", "ls":
+		return a.listCommand(ctx, args)
 	case "login":
 		return a.login(ctx, args)
 	case "logout":
-		if err := a.Store.Logout(ctx); err != nil {
+		err := a.Store.Logout(ctx)
+		if err := a.Cache.Clear(); err != nil {
+			return err
+		}
+		if err != nil {
 			return err
 		}
 		fmt.Println("Disconnected.")
 		return nil
-	case "help", "-h", "--help":
-		fmt.Print(usage)
+	case "version", "-v", "--version":
+		fmt.Println(version())
 		return nil
+	case "help", "-h", "--help":
+		return errHelp
 	}
 	return fmt.Errorf("unknown command %q; see: godrive help", command)
 }
@@ -146,19 +190,28 @@ func (a *App) login(ctx context.Context, args []string) error {
 	}
 	fmt.Printf("Opening your browser. If nothing happens, open this link:\n\n%s\n\nWaiting for you to allow access...\n", flow.URL)
 	_ = openBrowser(flow.URL) // the link above is the fallback
-	if err := flow.Wait(ctx); err != nil {
+	if err := a.finishLogin(ctx, flow); err != nil {
 		return err
 	}
 	c, err := a.connect(ctx)
 	if err != nil {
 		return err
 	}
-	account, err := c.drive.Account(ctx)
+	account, err := c.library.account(ctx, true)
 	if err != nil {
 		return err
 	}
 	fmt.Printf("Connected as %s.\n", account.Email)
 	return nil
+}
+
+// finishLogin waits for the user, who may have picked a different account than
+// the one the cache is about.
+func (a *App) finishLogin(ctx context.Context, flow *googleauth.Flow) error {
+	if err := flow.Wait(ctx); err != nil {
+		return err
+	}
+	return a.Cache.Clear()
 }
 
 func openBrowser(url string) error {

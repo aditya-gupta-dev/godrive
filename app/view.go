@@ -177,9 +177,9 @@ func (b *browser) list(height int) string {
 	p := b.here()
 	lines := make([]string, 0, height)
 	switch {
-	case p.err != nil && !p.loaded:
+	case p.err != nil && len(p.files) == 0:
 		lines = append(lines, faint.Render("  Could not load this. Press ctrl+r to try again."))
-	case p.loading != 0 && !p.loaded:
+	case p.loading != 0 && !p.loaded && len(p.files) == 0:
 		lines = append(lines, faint.Render("  Loading..."))
 	case len(p.files) == 0:
 		lines = append(lines, faint.Render("  Nothing here"))
@@ -202,18 +202,26 @@ func (b *browser) list(height int) string {
 	return strings.Join(lines, "\n")
 }
 
-func row(f drive.File, width int, selected, nameOnly bool) string {
-	name := clean(strings.ReplaceAll(f.Name, "\n", " "))
-	style := plain
+// oneLine describes a file in a form safe to print.
+func oneLine(f drive.File) (name, size string) {
+	name = clean(strings.ReplaceAll(f.Name, "\n", " "))
+	size = f.Kind()
 	if f.IsFolder() {
-		name, style = name+"/", folder
+		name += "/"
+	} else if size == "" {
+		size = meter.Bytes(f.Size)
 	}
 	if f.Shortcut {
 		name += " ↗"
 	}
-	size := f.Kind()
-	if size == "" && !f.IsFolder() {
-		size = meter.Bytes(f.Size)
+	return name, size
+}
+
+func row(f drive.File, width int, selected, nameOnly bool) string {
+	name, size := oneLine(f)
+	style := plain
+	if f.IsFolder() {
+		style = folder
 	}
 	date, last := "", ""
 	if !nameOnly && width >= 45 {

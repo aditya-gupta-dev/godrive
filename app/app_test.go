@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -14,6 +15,8 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
 
+	"github.com/aditya-gupta-dev/godrive/cache"
+	"github.com/aditya-gupta-dev/godrive/drive"
 	"github.com/aditya-gupta-dev/godrive/drivetest"
 	"github.com/aditya-gupta-dev/godrive/googleauth"
 )
@@ -28,7 +31,7 @@ func signedIn(t *testing.T) (*drivetest.Server, *App) {
 	t.Setenv("HOME", t.TempDir())
 	os.WriteFile(filepath.Join(dir, "credentials.json"), []byte(`{"installed":{"client_id":"x","redirect_uris":["http://localhost"]}}`), 0o600)
 	os.WriteFile(filepath.Join(dir, "token.json"), fmt.Appendf(nil, `{"access_token":"a","refresh_token":"r","expiry":%q}`, time.Now().Add(time.Hour).Format(time.RFC3339)), 0o600)
-	return s, &App{Store: &googleauth.Store{Dir: dir}, BaseURL: s.URL}
+	return s, &App{Store: &googleauth.Store{Dir: dir}, Cache: &cache.Store{Dir: filepath.Join(t.TempDir(), "cache")}, BaseURL: s.URL}
 }
 
 // driver runs a browser the way Bubble Tea does, minus the terminal.
@@ -136,7 +139,7 @@ func TestBrowseAndManage(t *testing.T) {
 	d.see("evil")
 	d.press("p")
 	d.see("Moved renamed.txt to My Drive")
-	if f, _ := s.Find("renamed.txt"); !reflect.DeepEqual(f.Parents, []string{"root"}) {
+	if f, _ := s.Find("renamed.txt"); !reflect.DeepEqual(f.Parents, []string{drivetest.RootID}) {
 		t.Errorf("parents after moving: %v", f.Parents)
 	}
 
@@ -297,23 +300,85 @@ func TestUploadCommand(t *testing.T) {
 	}
 }
 
-func TestParseUpload(t *testing.T) {
+func TestParseOptions(t *testing.T) {
 	for _, tt := range []struct {
-		args  string
-		paths []string
-		to    string
-		ok    bool
+		args string
+		rest []string
+		to   string
+		json bool
+		ok   bool
 	}{
-		{"a b --to X", []string{"a", "b"}, "X", true},
-		{"--to=X a", []string{"a"}, "X", true},
-		{"-- --to", []string{"--to"}, "", true},
-		{"a --to", nil, "", false},
-		{"a --tp X", nil, "", false},
-		{"", nil, "", false},
+		{"a b --to X", []string{"a", "b"}, "X", false, true},
+		{"--to=X --json a", []string{"a"}, "X", true, true},
+		{"-- --to", []string{"--to"}, "", false, true},
+		{"a --to", nil, "", false, false},
+		{"a --tp X", nil, "", false, false},
+		{"--json=1", nil, "", false, false},
+		{"a --help", nil, "", false, false},
+		{"", nil, "", false, true},
 	} {
-		paths, to, err := parseUpload(strings.Fields(tt.args))
-		if (err == nil) != tt.ok || !reflect.DeepEqual(paths, tt.paths) || to != tt.to {
-			t.Errorf("%q: %v %q %v", tt.args, paths, to, err)
+		to, asJSON := "", false
+		rest, err := options{map[string]*string{"--to": &to}, map[string]*bool{"--json": &asJSON}}.parse(strings.Fields(tt.args))
+		if (err == nil) != tt.ok || !reflect.DeepEqual(rest, tt.rest) || to != tt.to || asJSON != tt.json {
+			t.Errorf("%q: %v %q %v %v", tt.args, rest, to, asJSON, err)
 		}
+	}
+}
+
+func TestDownloadCommand(t *testing.T) {
+	s, a := signedIn(t)
+	photos := s.Add(drivetest.File{Name: "Photos", MIME: folderMIME, Parents: []string{"root"}})
+	s.Add(drivetest.File{Name: "cat.jpg", Parents: []string{photos}, Content: []byte("meow")})
+	dir := t.TempDir()
+	if err := a.run(context.Background(), []string{"download", "Photos/cat.jpg", "--to", dir}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := os.ReadFile(filepath.Join(dir, "cat.jpg")); string(got) != "meow" {
+		t.Errorf("downloaded %q", got)
+	}
+	for _, bad := range []string{"Photos", "Photos/dog.jpg", "cat.jpg"} {
+		if err := a.run(context.Background(), []string{"download", bad, "--to", dir}); err == nil {
+			t.Errorf("no error for %s", bad)
+		}
+	}
+}
+
+func TestPrintFiles(t *testing.T) {
+	files := []drive.File{{TargetID: "1", Name: "a\nb\x1b", MIME: folderMIME}, {TargetID: "2", Name: "c", Size: 2048}}
+	var out strings.Builder
+	printFiles(&out, files, false)
+	if want := "                          a b�/\n    2.0 KB                c\n"; out.String() != want {
+		t.Errorf("got %q, want %q", out.String(), want)
+	}
+	out.Reset()
+	printFiles(&out, files, true)
+	var got []map[string]any
+	if err := json.Unmarshal([]byte(out.String()), &got); err != nil || got[0]["name"] != "a\nb\x1b" || got[0]["folder"] != true || got[1]["size"] != 2048.0 {
+		t.Errorf("%v: %s", err, out.String())
+	}
+	out.Reset()
+	if printFiles(&out, nil, true); out.String() != "[]\n" {
+		t.Errorf("no files give %q", out.String())
+	}
+}
+
+func TestTokenMovesToTheCache(t *testing.T) {
+	config, cached := t.TempDir(), filepath.Join(t.TempDir(), "godrive")
+	old, now := filepath.Join(config, "token.json"), filepath.Join(cached, "token.json")
+	os.WriteFile(old, []byte("first"), 0o600)
+	moveToken(config, cached)
+	if data, _ := os.ReadFile(now); string(data) != "first" {
+		t.Errorf("moved %q", data)
+	}
+	os.WriteFile(old, []byte("stale"), 0o600)
+	moveToken(config, cached)
+	if data, _ := os.ReadFile(now); string(data) != "first" {
+		t.Errorf("a newer sign-in was replaced with %q", data)
+	}
+	if _, err := os.Stat(old); !os.IsNotExist(err) {
+		t.Error("a sign-in was left in the settings folder")
+	}
+	if info, _ := os.Stat(now); info.Mode().Perm() != 0o600 {
+		t.Errorf("mode is %v", info.Mode())
 	}
 }

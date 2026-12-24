@@ -14,6 +14,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 
+	"github.com/aditya-gupta-dev/godrive/cache"
 	"github.com/aditya-gupta-dev/godrive/drive"
 	"github.com/aditya-gupta-dev/godrive/googleauth"
 	"github.com/aditya-gupta-dev/godrive/picker"
@@ -42,6 +43,7 @@ const (
 type place struct {
 	kind    placeKind
 	id      string // folder ID
+	mine    bool   // it is inside My Drive
 	name    string
 	query   string
 	files   []drive.File
@@ -53,7 +55,7 @@ type place struct {
 }
 
 var topPlaces = []*place{
-	{kind: placeFolder, id: drive.RootID, name: "My Drive"},
+	{kind: placeFolder, id: drive.RootID, name: "My Drive", mine: true},
 	{kind: placeShared, name: "Shared with me"},
 	{kind: placeDrives, name: "Shared drives"},
 }
@@ -164,14 +166,18 @@ func (b *browser) begin() tea.Cmd {
 	b.c, b.screen = c, screenBrowse
 	b.stack = []*place{newTop()}
 	first := *topPlaces[0]
-	return tea.Batch(b.push(&first), b.loadAccount())
+	return tea.Batch(b.push(&first), b.loadAccount(false), prune(b.app.Cache))
 }
 
-func (b *browser) loadAccount() tea.Cmd {
+func prune(c *cache.Store) tea.Cmd {
+	return func() tea.Msg { c.Prune(keepUnused); return nil }
+}
+
+func (b *browser) loadAccount(fresh bool) tea.Cmd {
 	c := b.c
 	return func() tea.Msg {
 		// Purely decorative; a real problem also shows up when listing files.
-		a, _ := c.drive.Account(b.ctx)
+		a, _ := c.library.account(b.ctx, fresh)
 		return accountMsg{a}
 	}
 }
@@ -229,7 +235,11 @@ func (b *browser) selected() *drive.File {
 
 func (b *browser) push(p *place) tea.Cmd {
 	b.stack = append(b.stack, p)
-	return b.load(p)
+	if p.kind != placeTop && p.kind != placeSearch {
+		// Show what is known at once; load corrects it if needed.
+		p.files, p.loaded = b.c.library.peek(p.source())
+	}
+	return b.load(p, false)
 }
 
 func (b *browser) back() tea.Cmd {
@@ -237,47 +247,46 @@ func (b *browser) back() tea.Cmd {
 		return nil
 	}
 	b.stack = b.stack[:len(b.stack)-1]
-	if p := b.here(); !p.loaded {
-		return b.load(p)
+	if p := b.here(); p.kind != placeSearch || !p.loaded {
+		return b.load(p, false)
 	}
 	return nil
 }
 
-func (b *browser) load(p *place) tea.Cmd {
+func (p *place) source() source { return source{p.kind, p.id, p.mine} }
+
+// load brings p up to date. fresh skips the cache.
+func (b *browser) load(p *place, fresh bool) tea.Cmd {
 	if p.kind == placeTop {
 		return nil
 	}
 	b.requests++
 	p.loading, p.err = b.requests, nil
 	msg, c := filesMsg{place: p, request: b.requests}, b.c
-	kind, id, query := p.kind, p.id, p.query
+	from, query := p.source(), p.query
 	return func() tea.Msg {
-		switch kind {
-		case placeFolder:
-			msg.files, msg.err = c.drive.List(b.ctx, id)
-		case placeShared:
-			msg.files, msg.err = c.drive.SharedWithMe(b.ctx)
-		case placeDrives:
-			msg.files, msg.err = c.drive.SharedDrives(b.ctx)
-		case placeSearch:
-			msg.files, msg.more, msg.err = c.drive.Search(b.ctx, query)
+		if from.kind == placeSearch {
+			msg.files, msg.more, msg.err = c.library.Search(b.ctx, query)
+		} else {
+			msg.files, msg.err = c.library.list(b.ctx, from, fresh)
 		}
 		return msg
 	}
 }
 
-// changed reloads the current place and marks the others as out of date.
+// changed reloads the current place after something in Drive was changed. The
+// library knows which other listings that affects, but not about searches.
 func (b *browser) changed() tea.Cmd {
 	for _, p := range b.stack {
-		p.loaded = p.kind == placeTop
+		p.loaded = p.loaded && p.kind != placeSearch
 	}
-	return tea.Batch(b.load(b.here()), b.loadAccount())
+	return tea.Batch(b.load(b.here(), false), b.loadAccount(true))
 }
 
 // act runs a change to Drive in the background.
-func (b *browser) act(doing, done string, fn func(context.Context, *drive.Client) error) tea.Cmd {
+func (b *browser) act(doing, done string, fn func(context.Context, *library) error) tea.Cmd {
 	b.say(doing)
-	c := b.c.drive
+	c := b.c.library
 	return func() tea.Msg { return actionMsg{done, fn(b.ctx, c)} }
 }
 
@@ -405,15 +414,10 @@ func (b *browser) finished(msg transferDone) tea.Cmd {
 		b.succeed(msg.summary)
 	}
 	if msg.t.folder != "" && b.screen == screenBrowse {
-		for _, p := range b.stack {
-			if p.id == msg.t.folder {
-				p.loaded = false
-			}
-		}
 		if p := b.here(); p.id == msg.t.folder {
-			cmds = append(cmds, b.load(p))
+			cmds = append(cmds, b.load(p, false))
 		}
-		cmds = append(cmds, b.loadAccount())
+		cmds = append(cmds, b.loadAccount(true))
 	}
 	if len(b.transfers) > 0 {
 		cmds = append(cmds, b.startTransfer())
@@ -518,7 +522,7 @@ func (b *browser) login() tea.Cmd {
 	}
 	return func() tea.Msg {
 		defer cancel()
-		return loginMsg{flow, flow.Wait(ctx)}
+		return loginMsg{flow, b.app.finishLogin(ctx, flow)}
 	}
 }
 
@@ -566,13 +570,13 @@ func (b *browser) command(key string) tea.Cmd {
 			return b.push(&next)
 		}
 		if f != nil && f.IsFolder() {
-			return b.push(&place{kind: placeFolder, id: f.TargetID, name: f.Name})
+			return b.push(&place{kind: placeFolder, id: f.TargetID, name: f.Name, mine: p.mine && !f.Shortcut})
 		}
 		if f != nil && key == "enter" {
 			return b.askDownload(*f)
 		}
 	case "ctrl+r":
-		return b.load(p)
+		return b.load(p, true)
 	case "/":
 		return b.ask("Search all of Drive", "", func(text string) tea.Cmd {
 			if b.here().kind == placeSearch {
@@ -610,7 +614,7 @@ func (b *browser) intoFolder(key string, p *place) tea.Cmd {
 		b.picker = picker.New(b.pickerDir)
 	case "n":
 		return b.ask("New folder", "", func(name string) tea.Cmd {
-			return b.act("Creating folder...", "Created "+name, func(ctx context.Context, c *drive.Client) error {
+			return b.act("Creating folder...", "Created "+name, func(ctx context.Context, c *library) error {
 				_, err := c.Mkdir(ctx, name, p.id)
 				return err
 			})
@@ -622,7 +626,7 @@ func (b *browser) intoFolder(key string, p *place) tea.Cmd {
 		}
 		f := *b.moving
 		b.moving = nil
-		return b.act("Moving...", "Moved "+f.Name+" to "+p.name, func(ctx context.Context, c *drive.Client) error {
+		return b.act("Moving...", "Moved "+f.Name+" to "+p.name, func(ctx context.Context, c *library) error {
 			return c.Move(ctx, f.ID, p.id)
 		})
 	}
@@ -640,7 +644,7 @@ func (b *browser) withFile(key string, f drive.File) tea.Cmd {
 		return b.askDownload(f)
 	case "r":
 		return b.ask("Rename", f.Name, func(name string) tea.Cmd {
-			return b.act("Renaming...", "Renamed to "+name, func(ctx context.Context, c *drive.Client) error {
+			return b.act("Renaming...", "Renamed to "+name, func(ctx context.Context, c *library) error {
 				return c.Rename(ctx, f.ID, name)
 			})
 		})
@@ -648,7 +652,7 @@ func (b *browser) withFile(key string, f drive.File) tea.Cmd {
 		b.moving = &f
 	case "x":
 		b.confirm = &confirm{"Move " + clean(f.Name) + " to the trash?", func() tea.Cmd {
-			return b.act("Moving to trash...", "Moved "+f.Name+" to the trash", func(ctx context.Context, c *drive.Client) error {
+			return b.act("Moving to trash...", "Moved "+f.Name+" to the trash", func(ctx context.Context, c *library) error {
 				return c.Trash(ctx, f.ID)
 			})
 		}}

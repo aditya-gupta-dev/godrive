@@ -81,6 +81,7 @@ func newUpload(c *clients, paths []string, title, folderName string, resolve fun
 			return "", err
 		}
 		sent := 0
+		defer c.library.changed("", folder)
 		err = c.upload.Run(ctx, plan, folder, func(p upload.Progress) {
 			t.mu.Lock()
 			defer t.mu.Unlock()
