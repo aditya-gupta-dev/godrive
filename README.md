@@ -32,3 +32,10 @@ Windows, in PowerShell:
 ```
 irm https://raw.githubusercontent.com/aditya-gupta-dev/godrive/main/install.ps1 | iex
 ```
+
+Without a network, from a copy of this repository, if you have Go and have run `go mod download` before:
+
+```
+sh install-offline.sh                                          # Linux, macOS and FreeBSD
+powershell -ExecutionPolicy Bypass -File install-offline.ps1   # Windows
+```
