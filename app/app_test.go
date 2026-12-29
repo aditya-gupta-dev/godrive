@@ -300,6 +300,26 @@ func TestUploadCommand(t *testing.T) {
 	}
 }
 
+func TestUploadFolderNeedsFlag(t *testing.T) {
+	s, a := signedIn(t)
+	dir := filepath.Join(t.TempDir(), "trip")
+	os.MkdirAll(filepath.Join(dir, "day1"), 0o755)
+	os.WriteFile(filepath.Join(dir, "day1", "cat.jpg"), []byte("meow"), 0o644)
+	if err := a.run(context.Background(), []string{"upload", dir}); err == nil || !strings.Contains(err.Error(), "-r") {
+		t.Errorf("without -r: %v", err)
+	}
+	if calls := s.Calls(); len(calls) > 0 {
+		t.Errorf("refused, but still called %v", calls)
+	}
+	if err := a.run(context.Background(), []string{"upload", "-r", dir}); err != nil {
+		t.Fatal(err)
+	}
+	day, _ := s.Find("day1")
+	if f, _ := s.Find("cat.jpg"); string(f.Content) != "meow" || f.Parents[0] != day.ID {
+		t.Errorf("stored %+v in %+v", f, day)
+	}
+}
+
 func TestParseOptions(t *testing.T) {
 	for _, tt := range []struct {
 		args string

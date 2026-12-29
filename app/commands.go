@@ -18,18 +18,20 @@ import (
 )
 
 func (a *App) uploadCommand(ctx context.Context, args []string) error {
-	to := ""
-	paths, err := options{text: map[string]*string{"--to": &to}}.parse(args)
+	to, recursive := "", false
+	paths, err := options{text: map[string]*string{"--to": &to}, on: map[string]*bool{"-r": &recursive}}.parse(args)
 	if err != nil {
 		return err
 	}
 	if len(paths) == 0 {
-		return errors.New("usage: godrive upload <path>... [--to folder]")
+		return errors.New("usage: godrive upload [-r] <path>... [--to folder]")
 	}
 	// Catch typos before anything touches the network.
 	for _, p := range paths {
-		if _, err := os.Stat(p); err != nil {
+		if info, err := os.Stat(p); err != nil {
 			return err
+		} else if info.IsDir() && !recursive {
+			return fmt.Errorf("%s is a folder; add -r to upload it with everything inside", p)
 		}
 	}
 	c, err := a.connect(ctx)

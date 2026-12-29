@@ -31,7 +31,8 @@ const usage = `godrive - Google Drive in your terminal
       --shared                              list what others shared with you
       --json                                print JSON, for scripts
       --refresh                             ask Drive again, ignoring the cache
-  godrive upload <path>... [--to folder]  upload files or folders to Drive
+  godrive upload <path>... [--to folder]  upload files to Drive, by default to My Drive
+      -r                                    upload folders too, with everything inside
   godrive download <file>... [--to dir]   download files, by default to here
   godrive login [client.json]             connect your Google account
   godrive logout                          disconnect and forget the account
