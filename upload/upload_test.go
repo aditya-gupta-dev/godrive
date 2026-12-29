@@ -247,6 +247,19 @@ func TestFolderKeepsStructure(t *testing.T) {
 	}
 }
 
+func TestScanTopLeavesOutSubfolders(t *testing.T) {
+	dir := t.TempDir()
+	write(t, filepath.Join(dir, "one.txt"), []byte("1"))
+	write(t, filepath.Join(dir, "sub", "deeper", "two.txt"), []byte("22"))
+	plan, err := ScanTop(dir, filepath.Join(dir, "one.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plan.items) != 3 || plan.Files != 2 || plan.Bytes != 2 || plan.LeftOut != 1 {
+		t.Errorf("plan is %+v", plan)
+	}
+}
+
 func TestOneBadFileDoesNotStopTheRest(t *testing.T) {
 	d, c := newFake(t)
 	d.fault = func(n int, f *stored, w http.ResponseWriter, r *http.Request) bool {

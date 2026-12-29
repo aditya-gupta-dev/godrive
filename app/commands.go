@@ -28,10 +28,8 @@ func (a *App) uploadCommand(ctx context.Context, args []string) error {
 	}
 	// Catch typos before anything touches the network.
 	for _, p := range paths {
-		if info, err := os.Stat(p); err != nil {
+		if _, err := os.Stat(p); err != nil {
 			return err
-		} else if info.IsDir() && !recursive {
-			return fmt.Errorf("%s is a folder; add -r to upload it with everything inside", p)
 		}
 	}
 	c, err := a.connect(ctx)
@@ -47,7 +45,7 @@ func (a *App) uploadCommand(ctx context.Context, args []string) error {
 	if to != "" {
 		dest = clean(to)
 	}
-	return show(ctx, newUpload(c, paths, title+" to "+dest, dest, func(ctx context.Context) (string, error) {
+	return show(ctx, newUpload(c, paths, recursive, title+" to "+dest, dest, func(ctx context.Context) (string, error) {
 		return c.library.resolveFolder(ctx, to)
 	}))
 }

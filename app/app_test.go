@@ -300,23 +300,34 @@ func TestUploadCommand(t *testing.T) {
 	}
 }
 
-func TestUploadFolderNeedsFlag(t *testing.T) {
-	s, a := signedIn(t)
+func TestUploadRecursiveFlag(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "trip")
 	os.MkdirAll(filepath.Join(dir, "day1"), 0o755)
-	os.WriteFile(filepath.Join(dir, "day1", "cat.jpg"), []byte("meow"), 0o644)
-	if err := a.run(context.Background(), []string{"upload", dir}); err == nil || !strings.Contains(err.Error(), "-r") {
-		t.Errorf("without -r: %v", err)
-	}
-	if calls := s.Calls(); len(calls) > 0 {
-		t.Errorf("refused, but still called %v", calls)
-	}
-	if err := a.run(context.Background(), []string{"upload", "-r", dir}); err != nil {
-		t.Fatal(err)
-	}
-	day, _ := s.Find("day1")
-	if f, _ := s.Find("cat.jpg"); string(f.Content) != "meow" || f.Parents[0] != day.ID {
-		t.Errorf("stored %+v in %+v", f, day)
+	top, deep := filepath.Join(dir, "plan.txt"), filepath.Join(dir, "day1", "cat.jpg")
+	os.WriteFile(top, []byte("plan"), 0o644)
+	os.WriteFile(deep, []byte("meow"), 0o644)
+	for _, tt := range []struct {
+		args []string
+		want []string
+	}{
+		{[]string{dir}, []string{"trip", "plan.txt"}},
+		{[]string{"-r", dir}, []string{"trip", "plan.txt", "day1", "cat.jpg"}},
+		{[]string{top}, []string{"plan.txt"}},
+		{[]string{"-r", top}, []string{"plan.txt"}},
+	} {
+		s, a := signedIn(t)
+		if err := a.run(context.Background(), append([]string{"upload"}, tt.args...)); err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for _, name := range []string{"trip", "plan.txt", "day1", "cat.jpg"} {
+			if _, ok := s.Find(name); ok {
+				got = append(got, name)
+			}
+		}
+		if !reflect.DeepEqual(got, tt.want) {
+			t.Errorf("upload %v stored %v, want %v", tt.args, got, tt.want)
+		}
 	}
 }
 

@@ -14,7 +14,7 @@ Google Drive in your terminal, written in Go with [Charm](https://charm.land).
 ```
 godrive                                    browse
 godrive list Photos/2024                   list a folder
-godrive upload cat.jpg --to Photos/2024    upload files, or folders with -r
+godrive upload cat.jpg --to Photos/2024    upload files or folders
 godrive download Photos/2024/cat.jpg       download files
 godrive help                               everything else
 ```

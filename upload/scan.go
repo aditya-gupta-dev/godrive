@@ -21,10 +21,16 @@ type Plan struct {
 	Files   int
 	Bytes   int64
 	Skipped int // links and special files found inside folders
+	LeftOut int // subfolders that ScanTop did not go into
 }
 
 // Scan works out what uploading paths involves. Folders include their contents.
-func Scan(paths ...string) (*Plan, error) {
+func Scan(paths ...string) (*Plan, error) { return scan(paths, true) }
+
+// ScanTop is like Scan, but leaves out the subfolders of folders.
+func ScanTop(paths ...string) (*Plan, error) { return scan(paths, false) }
+
+func scan(paths []string, recursive bool) (*Plan, error) {
 	p := &Plan{}
 	for _, path := range paths {
 		abs, err := filepath.Abs(path)
@@ -37,7 +43,7 @@ func Scan(paths ...string) (*Plan, error) {
 		}
 		switch {
 		case info.IsDir():
-			if err := p.addTree(abs); err != nil {
+			if err := p.addTree(abs, recursive); err != nil {
 				return nil, err
 			}
 		case info.Mode().IsRegular():
@@ -55,7 +61,7 @@ func (p *Plan) addFile(path, name string, parent int, size int64) {
 	p.Bytes += size
 }
 
-func (p *Plan) addTree(abs string) error {
+func (p *Plan) addTree(abs string, recursive bool) error {
 	// WalkDir does not follow links, so resolve the starting folder first.
 	root, err := filepath.EvalSymlinks(abs)
 	if err != nil {
@@ -71,6 +77,9 @@ func (p *Plan) addTree(abs string) error {
 			parent, name = index[filepath.Dir(path)], d.Name()
 		}
 		switch {
+		case d.IsDir() && path != root && !recursive:
+			p.LeftOut++
+			return fs.SkipDir
 		case d.IsDir():
 			index[path] = len(p.items)
 			p.items = append(p.items, item{path: path, name: name, parent: parent, dir: true})

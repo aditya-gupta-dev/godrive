@@ -502,7 +502,7 @@ func (b *browser) pickerKey(key string) tea.Cmd {
 	}
 	b.pickerDir, b.picker = b.picker.Dir, nil
 	p := b.here()
-	t := newUpload(b.c, []string{path}, "Uploading "+clean(filepath.Base(path)), clean(p.name),
+	t := newUpload(b.c, []string{path}, true, "Uploading "+clean(filepath.Base(path)), clean(p.name),
 		func(context.Context) (string, error) { return p.id, nil })
 	t.folder = p.id
 	return b.enqueue(t)

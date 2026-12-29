@@ -70,9 +70,14 @@ func (t *transfer) view(width int) string {
 }
 
 // newUpload sends paths to a folder, which resolve looks up when the time comes.
-func newUpload(c *clients, paths []string, title, folderName string, resolve func(context.Context) (string, error)) *transfer {
+// Subfolders are only included if recursive is set.
+func newUpload(c *clients, paths []string, recursive bool, title, folderName string, resolve func(context.Context) (string, error)) *transfer {
 	return &transfer{title: title, meter: meter.New(), run: func(ctx context.Context, t *transfer) (string, error) {
-		plan, err := upload.Scan(paths...)
+		scan := upload.ScanTop
+		if recursive {
+			scan = upload.Scan
+		}
+		plan, err := scan(paths...)
 		if err != nil {
 			return "", err
 		}
@@ -96,6 +101,9 @@ func newUpload(c *clients, paths []string, title, folderName string, resolve fun
 		summary := fmt.Sprintf("Uploaded %s to %s", plural(sent, "file", "files"), folderName)
 		if plan.Skipped > 0 {
 			summary += fmt.Sprintf(" (skipped %s)", plural(plan.Skipped, "link or special file", "links and special files"))
+		}
+		if plan.LeftOut > 0 {
+			summary += fmt.Sprintf(" (left out %s; -r includes everything)", plural(plan.LeftOut, "subfolder", "subfolders"))
 		}
 		return summary, err
 	}}
